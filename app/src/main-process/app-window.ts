@@ -462,6 +462,11 @@ export class AppWindow {
     return this.window.isMaximized()
   }
 
+  /** Get the underlying BrowserWindow. */
+  public get browserWindow(): Electron.BrowserWindow {
+    return this.window
+  }
+
   public getCurrentWindowState() {
     return getWindowState(this.window)
   }

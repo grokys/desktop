@@ -55,7 +55,37 @@ import { CLIAction } from '../lib/cli-action'
 app.setAppLogsPath()
 enableSourceMaps()
 
-let mainWindow: AppWindow | null = null
+/** Set of all open application windows */
+const appWindows = new Set<AppWindow>()
+
+/**
+ * Find the AppWindow that owns the given WebContents.
+ * Returns undefined if no matching window is found.
+ */
+function getWindowFromWebContents(
+  webContents: Electron.WebContents
+): AppWindow | undefined {
+  const browserWindow = BrowserWindow.fromWebContents(webContents)
+  if (!browserWindow) {
+    return undefined
+  }
+  for (const appWindow of appWindows) {
+    if (appWindow.browserWindow === browserWindow) {
+      return appWindow
+    }
+  }
+  return undefined
+}
+
+/**
+ * Get any open window. Used for operations that just need a window
+ * but don't care which one (e.g., showing dialogs when source is unknown).
+ */
+function getAnyWindow(): AppWindow | undefined {
+  const iterator = appWindows.values()
+  const first = iterator.next()
+  return first.done ? undefined : first.value
+}
 
 const launchTime = now()
 
@@ -69,18 +99,19 @@ let onDidLoadFns: Array<OnDidLoadFn> | null = []
 function handleUncaughtException(error: Error) {
   preventQuit = true
 
-  // If we haven't got a window we'll assume it's because
-  // we've just launched and haven't created it yet.
+  // If we haven't got any windows we'll assume it's because
+  // we've just launched and haven't created one yet.
   // It could also be because we're encountering an unhandled
   // exception on shutdown but that's less likely and since
   // this only affects the presentation of the crash dialog
   // it's a safe assumption to make.
-  const isLaunchError = mainWindow === null
+  const isLaunchError = appWindows.size === 0
 
-  if (mainWindow) {
-    mainWindow.destroy()
-    mainWindow = null
+  // Destroy all windows before showing the crash dialog
+  for (const window of appWindows) {
+    window.destroy()
   }
+  appWindows.clear()
 
   showUncaughtException(isLaunchError, error)
 }
@@ -176,17 +207,18 @@ if (!handlingSquirrelEvent) {
   isDuplicateInstance = !gotSingleInstanceLock
 
   app.on('second-instance', (event, args, workingDirectory) => {
-    // Someone tried to run a second instance, we should focus our window.
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore()
+    // Someone tried to run a second instance, we should focus an existing window.
+    const window = getAnyWindow()
+    if (window) {
+      if (window.isMinimized()) {
+        window.restore()
       }
 
-      if (!mainWindow.isVisible()) {
-        mainWindow.show()
+      if (!window.isVisible()) {
+        window.show()
       }
 
-      mainWindow.focus()
+      window.focus()
     }
 
     handleCommandLineArguments(args)
@@ -379,8 +411,9 @@ app.on('ready', () => {
       // https://github.com/electron/electron/issues/2717
       Menu.setApplicationMenu(newMenu)
 
-      if (mainWindow !== null) {
-        mainWindow.sendAppMenu()
+      // Send the updated menu to all windows
+      for (const window of appWindows) {
+        window.sendAppMenu()
       }
 
       return
@@ -425,10 +458,13 @@ app.on('ready', () => {
       }
     }
 
-    if (menuHasChanged && mainWindow) {
+    if (menuHasChanged && appWindows.size > 0) {
       // https://github.com/electron/electron/issues/2717
       Menu.setApplicationMenu(newMenu)
-      mainWindow.sendAppMenu()
+      // Send the updated menu to all windows
+      for (const window of appWindows) {
+        window.sendAppMenu()
+      }
     }
   })
 
@@ -479,9 +515,12 @@ app.on('ready', () => {
       }
     }
 
-    if (sendMenuChangedEvent && mainWindow) {
+    if (sendMenuChangedEvent && appWindows.size > 0) {
       Menu.setApplicationMenu(currentMenu)
-      mainWindow.sendAppMenu()
+      // Send the updated menu to all windows
+      for (const window of appWindows) {
+        window.sendAppMenu()
+      }
     }
   })
 
@@ -512,43 +551,55 @@ app.on('ready', () => {
   })
 
   ipcMain.handle('check-for-updates', async (_, url) =>
-    mainWindow?.checkForUpdates(url)
+    getAnyWindow()?.checkForUpdates(url)
   )
 
   ipcMain.on('quit-and-install-updates', () =>
-    mainWindow?.quitAndInstallUpdate()
+    getAnyWindow()?.quitAndInstallUpdate()
   )
 
   ipcMain.on('quit-app', () => app.quit())
 
-  ipcMain.on('minimize-window', () => mainWindow?.minimizeWindow())
+  /** An event sent by the renderer to create a new window */
+  ipcMain.on('create-new-window', () => {
+    createWindow()
+  })
 
-  ipcMain.on('maximize-window', () => mainWindow?.maximizeWindow())
+  ipcMain.on('minimize-window', event => {
+    getWindowFromWebContents(event.sender)?.minimizeWindow()
+  })
 
-  ipcMain.on('unmaximize-window', () => mainWindow?.unmaximizeWindow())
+  ipcMain.on('maximize-window', event => {
+    getWindowFromWebContents(event.sender)?.maximizeWindow()
+  })
 
-  ipcMain.on('close-window', () => mainWindow?.closeWindow())
+  ipcMain.on('unmaximize-window', event => {
+    getWindowFromWebContents(event.sender)?.unmaximizeWindow()
+  })
 
-  ipcMain.handle(
-    'is-window-maximized',
-    async () => mainWindow?.isMaximized() ?? false
-  )
+  ipcMain.on('close-window', event => {
+    getWindowFromWebContents(event.sender)?.closeWindow()
+  })
+
+  ipcMain.handle('is-window-maximized', async event => {
+    return getWindowFromWebContents(event.sender)?.isMaximized() ?? false
+  })
 
   ipcMain.handle('get-apple-action-on-double-click', async () =>
     systemPreferences.getUserDefault('AppleActionOnDoubleClick', 'string')
   )
 
-  ipcMain.handle('get-current-window-state', async () =>
-    mainWindow?.getCurrentWindowState()
-  )
+  ipcMain.handle('get-current-window-state', async event => {
+    return getWindowFromWebContents(event.sender)?.getCurrentWindowState()
+  })
 
-  ipcMain.handle('get-current-window-zoom-factor', async () =>
-    mainWindow?.getCurrentWindowZoomFactor()
-  )
+  ipcMain.handle('get-current-window-zoom-factor', async event => {
+    return getWindowFromWebContents(event.sender)?.getCurrentWindowZoomFactor()
+  })
 
-  ipcMain.on('set-window-zoom-factor', (_, zoomFactor: number) =>
-    mainWindow?.setWindowZoomFactor(zoomFactor)
-  )
+  ipcMain.on('set-window-zoom-factor', (event, zoomFactor: number) => {
+    getWindowFromWebContents(event.sender)?.setWindowZoomFactor(zoomFactor)
+  })
 
   if (__WIN32__) {
     ipcMain.on('install-windows-cli', installWindowsCLI)
@@ -559,7 +610,9 @@ app.on('ready', () => {
    * An event sent by the renderer asking for a copy of the current
    * application menu.
    */
-  ipcMain.on('get-app-menu', () => mainWindow?.sendAppMenu())
+  ipcMain.on('get-app-menu', event => {
+    getWindowFromWebContents(event.sender)?.sendAppMenu()
+  })
 
   ipcMain.on('show-certificate-trust-dialog', (_, certificate, message) => {
     // This API is only implemented for macOS and Windows right now.
@@ -637,12 +690,14 @@ app.on('ready', () => {
   )
 
   /** An event sent by the renderer asking to select all of the window's contents */
-  ipcMain.on('select-all-window-contents', () =>
-    mainWindow?.selectAllWindowContents()
-  )
+  ipcMain.on('select-all-window-contents', event => {
+    getWindowFromWebContents(event.sender)?.selectAllWindowContents()
+  })
 
   /** An event sent by the renderer indicating a modal dialog is opened */
-  ipcMain.on('dialog-did-open', () => mainWindow?.dialogDidOpen())
+  ipcMain.on('dialog-did-open', event => {
+    getWindowFromWebContents(event.sender)?.dialogDidOpen()
+  })
 
   /**
    * An event sent by the renderer asking whether the Desktop is in the
@@ -668,30 +723,31 @@ app.on('ready', () => {
    *
    * Returns null if filepath is undefined or if dialog is canceled.
    */
-  ipcMain.handle(
-    'show-save-dialog',
-    async (_, options) => mainWindow?.showSaveDialog(options) ?? null
-  )
+  ipcMain.handle('show-save-dialog', async (event, options) => {
+    return (
+      getWindowFromWebContents(event.sender)?.showSaveDialog(options) ?? null
+    )
+  })
 
   /**
    * An event sent by the renderer asking to show the open dialog
    */
-  ipcMain.handle(
-    'show-open-dialog',
-    async (_, options) => mainWindow?.showOpenDialog(options) ?? null
-  )
+  ipcMain.handle('show-open-dialog', async (event, options) => {
+    return (
+      getWindowFromWebContents(event.sender)?.showOpenDialog(options) ?? null
+    )
+  })
 
   /**
    * An event sent by the renderer asking obtain whether the window is focused
    */
-  ipcMain.handle(
-    'is-window-focused',
-    async () => mainWindow?.isFocused() ?? false
-  )
+  ipcMain.handle('is-window-focused', async event => {
+    return getWindowFromWebContents(event.sender)?.isFocused() ?? false
+  })
 
-  /** An event sent by the renderer asking to focus the main window. */
-  ipcMain.on('focus-window', () => {
-    mainWindow?.focus()
+  /** An event sent by the renderer asking to focus its window. */
+  ipcMain.on('focus-window', event => {
+    getWindowFromWebContents(event.sender)?.focus()
   })
 
   ipcMain.on('set-native-theme-source', (_, themeName) => {
@@ -753,6 +809,9 @@ app.on(
 function createWindow() {
   const window = new AppWindow()
 
+  // Add window to the registry
+  appWindows.add(window)
+
   if (__DEV__) {
     const {
       default: installExtension,
@@ -776,8 +835,9 @@ function createWindow() {
   }
 
   window.onClosed(() => {
-    mainWindow = null
-    if (!__DARWIN__ && !preventQuit) {
+    appWindows.delete(window)
+    // On non-macOS, quit the app when the last window is closed
+    if (!__DARWIN__ && !preventQuit && appWindows.size === 0) {
       app.quit()
     }
   })
@@ -790,16 +850,17 @@ function createWindow() {
       rendererReadyTime: window.rendererReadyTime!,
     })
 
-    const fns = onDidLoadFns!
-    onDidLoadFns = null
-    for (const fn of fns) {
-      fn(window)
+    // Only process queued functions for the first window
+    if (onDidLoadFns !== null) {
+      const fns = onDidLoadFns
+      onDidLoadFns = null
+      for (const fn of fns) {
+        fn(window)
+      }
     }
   })
 
   window.load()
-
-  mainWindow = window
 }
 
 /**
@@ -810,8 +871,9 @@ function onDidLoad(fn: OnDidLoadFn) {
   if (onDidLoadFns) {
     onDidLoadFns.push(fn)
   } else {
-    if (mainWindow) {
-      fn(mainWindow)
+    const window = getAnyWindow()
+    if (window) {
+      fn(window)
     }
   }
 }

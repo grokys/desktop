@@ -176,6 +176,13 @@ export function buildDefaultMenu({
     label: __DARWIN__ ? 'View' : '&View',
     submenu: [
       {
+        label: __DARWIN__ ? 'New Window' : '&New Window',
+        id: 'new-window',
+        accelerator: 'CmdOrCtrl+Shift+N',
+        click: emit('new-window'),
+      },
+      separator,
+      {
         label: __DARWIN__ ? 'Show Changes' : '&Changes',
         id: 'show-changes',
         accelerator: 'CmdOrCtrl+1',

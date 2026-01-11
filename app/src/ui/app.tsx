@@ -436,6 +436,8 @@ export class App extends React.Component<IAppProps, IAppState> {
     }
 
     switch (name) {
+      case 'new-window':
+        return ipcRenderer.send('create-new-window')
       case 'push':
         return this.push()
       case 'force-push':
